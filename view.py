@@ -1,8 +1,11 @@
 """View: the CustomTkinter window. It only talks to the view model."""
 from __future__ import annotations
 
+from datetime import date
+
 import customtkinter as ctk
 
+from datepicker import DatePickerDialog
 from model import Task
 from viewmodel import PlannerViewModel
 
@@ -19,6 +22,7 @@ class PlannerView(ctk.CTk):
         self.minsize(480, 400)
 
         self._done_font = ctk.CTkFont(overstrike=True)
+        self._picker = None
         self._build_ui()
 
         self.vm.subscribe(self._on_event)
@@ -39,8 +43,17 @@ class PlannerView(ctk.CTk):
         self.title_entry.grid(row=0, column=0, columnspan=3, padx=8, pady=(8, 4), sticky="ew")
         self.title_entry.bind("<Return>", lambda _e: self._add())
 
-        self.due_entry = ctk.CTkEntry(form, placeholder_text="Due (YYYY-MM-DD)", width=150)
-        self.due_entry.grid(row=1, column=0, padx=(8, 4), pady=(0, 8), sticky="w")
+        due_row = ctk.CTkFrame(form, fg_color="transparent")
+        due_row.grid(row=1, column=0, padx=(8, 4), pady=(0, 8), sticky="w")
+
+        # You can still type a date here directly...
+        self.due_entry = ctk.CTkEntry(due_row, placeholder_text="Due (YYYY-MM-DD)", width=150)
+        self.due_entry.grid(row=0, column=0)
+
+        # ...or open the popup to pick month / day / year.
+        ctk.CTkButton(due_row, text="Pick date", width=80, command=self._open_date_picker).grid(
+            row=0, column=1, padx=(6, 0)
+        )
 
         self.priority_menu = ctk.CTkOptionMenu(form, values=list(PRIORITY_VALUES), width=100)
         self.priority_menu.set("Medium")
@@ -69,6 +82,20 @@ class PlannerView(ctk.CTk):
         self.title_entry.delete(0, "end")
         self.due_entry.delete(0, "end")
         self.title_entry.focus()
+
+    def _open_date_picker(self) -> None:
+        if self._picker is not None and self._picker.winfo_exists():
+            self._picker.focus()
+            return
+        try:  # start on whatever was typed, if it's a valid date
+            initial = date.fromisoformat(self.due_entry.get().strip())
+        except ValueError:
+            initial = None
+        self._picker = DatePickerDialog(self, self._set_due, initial)
+
+    def _set_due(self, iso_date: str) -> None:
+        self.due_entry.delete(0, "end")
+        self.due_entry.insert(0, iso_date)
 
     # ------------------------------------------------------------------
     # View model -> UI (always runs on the Tk thread via _poll)
