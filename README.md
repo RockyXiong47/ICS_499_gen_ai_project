@@ -13,7 +13,7 @@ computers run the **client** app, log in, and see the same tasks.
 
 | Computer | Files needed |
 |---|---|
-| Server | `server.py`, `server_auth.py`, `server_tasks.py`, `model.py` (Python 3.9+, **nothing to install**) |
+| Server | `server.py`, `server_auth.py`, `server_tasks.py`, `model.py`, `make_cert.py` (Python 3.9+; nothing to install to run it, `make_cert.py` needs `pip install cryptography` once) |
 | Each client | `main.py`, `view.py`, `viewmodel.py`, `backend.py`, `model.py`, `datepicker.py`, `editdialog.py`, `login_view.py`, `client_config.py` (+ `pip install customtkinter`) |
 
 ## 1. Set up the server
@@ -29,14 +29,18 @@ python server.py import alice planner.json
 ### Turn on encryption (strongly recommended)
 
 Without TLS, your password and tasks travel as plain text. Make a certificate
-once, using the server's real LAN IP and/or hostname:
+once, listing the server's LAN IP and/or hostname (this works the same on
+Windows, macOS and Linux, and needs no `openssl`):
 
-```bash
-openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 825 \
-  -subj "/CN=planner" -addext "subjectAltName=IP:192.168.1.50,DNS:myserver.local"
+```
+pip install cryptography
+python make_cert.py 192.168.1.50 myserver.local
 ```
 
 Keep `key.pem` on the server only. Copy `cert.pem` to each client computer.
+To find the server's LAN IP on Windows, run `ipconfig` and look for "IPv4 Address".
+Type each command on **one line** (the `\` line breaks you see in many
+online examples don't work in PowerShell).
 
 ### Start it
 
@@ -65,6 +69,32 @@ password. If you made a self-signed certificate, pick `cert.pem` under
 time; **Log out** ends the session on the server and forgets it locally.
 
 `python main.py --local` still works with a local `planner.json` and no server.
+
+## Running everything in PyCharm
+
+**Try it on one computer first, with no certificate.** Run the server and one
+client on the same machine and connect to `http://127.0.0.1:8765` (the login
+window only warns about `http://` for addresses other than this computer).
+
+1. Install packages: PyCharm → Settings → Python Interpreter → `+` →
+   `customtkinter` (and `cryptography` if you'll make a certificate). Or in
+   the PyCharm Terminal: `pip install customtkinter cryptography`.
+2. **Run → Edit Configurations → `+` → Python.** Make one configuration per
+   job. Set *Working directory* to the planner folder for all of them:
+
+   | Name | Script | Parameters |
+   |---|---|---|
+   | Server | `server.py` | `serve --host 0.0.0.0 --port 8765` |
+   | Add user | `server.py` | `adduser alice` |
+   | Client | `main.py` | *(none)* |
+
+   For **Add user**, tick *Emulate terminal in output console* (under
+   *Modify options*), otherwise PyCharm can't hide the password prompt.
+3. Run **Add user** once, then **Server** (it keeps running in its own tab),
+   then **Client** and log in with `http://127.0.0.1:8765`.
+4. For real use over your network, add `--cert cert.pem --key key.pem` to the
+   Server parameters (after running `make_cert.py`), and use
+   `https://<server-ip>:8765` in the clients.
 
 ## How it behaves
 
