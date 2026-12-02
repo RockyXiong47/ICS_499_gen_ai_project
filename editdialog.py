@@ -1,4 +1,4 @@
-"""Popup for editing an existing task (title, due date, priority, notes)."""
+"""Popup for editing an existing task (title, due date, priority, description)."""
 from __future__ import annotations
 
 from datetime import date
@@ -15,7 +15,7 @@ PRIORITY_NAMES = {v: k for k, v in PRIORITY_VALUES.items()}
 
 
 class EditTaskDialog(ctk.CTkToplevel):
-    """Calls on_save(title, due, notes, priority) when the user saves, then closes."""
+    """Calls on_save(title, due, description, priority) when the user saves, then closes."""
 
     def __init__(self, master, task: Task, on_save: Callable[[str, str, str, int], None]):
         super().__init__(master)
@@ -51,12 +51,12 @@ class EditTaskDialog(ctk.CTkToplevel):
         self.priority_menu.set(PRIORITY_NAMES.get(task.priority, "Medium"))
         self.priority_menu.grid(row=1, column=2, padx=(16, 0))
 
-        # --- notes ---
-        ctk.CTkLabel(self, text="Notes", anchor="w").grid(
+        # --- description ---
+        ctk.CTkLabel(self, text="Description", anchor="w").grid(
             row=3, column=0, sticky="w", padx=16, pady=(4, 0))
-        self.notes_box = ctk.CTkTextbox(self, width=380, height=110)
-        self.notes_box.insert("1.0", task.notes)
-        self.notes_box.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 4))
+        self.description_box = ctk.CTkTextbox(self, width=380, height=110)
+        self.description_box.insert("1.0", task.description)
+        self.description_box.grid(row=4, column=0, sticky="ew", padx=16, pady=(2, 4))
 
         # --- inline error + buttons ---
         self.error_label = ctk.CTkLabel(self, text="", text_color="#e5534b", anchor="w")
@@ -70,7 +70,7 @@ class EditTaskDialog(ctk.CTkToplevel):
         ).grid(row=0, column=0, padx=(0, 6))
         ctk.CTkButton(buttons, text="Save", width=80, command=self._save).grid(row=0, column=1)
 
-        # Enter saves from the single-line fields (Enter in Notes still adds a new line).
+        # Enter saves from the single-line fields (Enter in Description still adds a new line).
         self.title_entry.bind("<Return>", lambda _e: self._save())
         self.due_entry.bind("<Return>", lambda _e: self._save())
         self.bind("<Escape>", lambda _e: self.destroy())
@@ -90,7 +90,7 @@ class EditTaskDialog(ctk.CTkToplevel):
         self._on_save(
             title.strip(),
             due_iso or "",
-            self.notes_box.get("1.0", "end").strip(),
+            self.description_box.get("1.0", "end").strip(),
             PRIORITY_VALUES[self.priority_menu.get()],
         )
         self.destroy()

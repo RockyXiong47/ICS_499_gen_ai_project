@@ -85,21 +85,23 @@ class PlannerViewModel:
     def load(self) -> None:
         self._jobs.put(self._do_load)
 
-    def add_task(self, title: str, due: str = "", priority: int = 2) -> None:
+    def add_task(self, title: str, due: str = "", priority: int = 2,
+                 description: str = "") -> None:
         error, due_iso = check_fields(title, due)
         if error:
             self._emit("error", error)
             return
-        title = title.strip()
-        self._jobs.put(lambda: self._do_add(title, due_iso, priority))
+        title, description = title.strip(), description.strip()
+        self._jobs.put(lambda: self._do_add(title, due_iso, priority, description))
 
-    def update_task(self, task_id: str, title: str, due: str, notes: str, priority: int) -> None:
+    def update_task(self, task_id: str, title: str, due: str, description: str,
+                    priority: int) -> None:
         error, due_iso = check_fields(title, due)
         if error:
             self._emit("error", error)
             return
-        title = title.strip()
-        self._jobs.put(lambda: self._do_update(task_id, title, due_iso, notes, priority))
+        title, description = title.strip(), description.strip()
+        self._jobs.put(lambda: self._do_update(task_id, title, due_iso, description, priority))
 
     def toggle_done(self, task_id: str) -> None:
         self._jobs.put(lambda: self._do_toggle(task_id))
@@ -145,17 +147,17 @@ class PlannerViewModel:
         self._emit("undo", None)
         self._publish(f"Loaded {len(loaded)} task(s).")
 
-    def _do_add(self, title: str, due: Optional[str], priority: int) -> None:
+    def _do_add(self, title: str, due: Optional[str], priority: int, description: str) -> None:
         with self._lock:
-            self._tasks.append(Task(title=title, due=due, priority=priority))
+            self._tasks.append(Task(title=title, due=due, priority=priority, description=description))
         self._save_and_publish()
 
     def _do_update(self, task_id: str, title: str, due: Optional[str],
-                   notes: str, priority: int) -> None:
+                   description: str, priority: int) -> None:
         with self._lock:
             for t in self._tasks:
                 if t.id == task_id:
-                    t.title, t.due, t.notes, t.priority = title, due, notes, priority
+                    t.title, t.due, t.description, t.priority = title, due, description, priority
         self._save_and_publish("Task updated.")
 
     def _do_toggle(self, task_id: str) -> None:
@@ -232,7 +234,7 @@ class PlannerViewModel:
         needle = self._search.strip().lower()
         items = [
             t for t in tasks
-            if keep(t) and (not needle or needle in t.title.lower() or needle in t.notes.lower())
+            if keep(t) and (not needle or needle in t.title.lower() or needle in t.description.lower())
         ]
 
         far_future = "9999-12-31"
