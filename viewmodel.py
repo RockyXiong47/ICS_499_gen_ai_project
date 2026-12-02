@@ -1,21 +1,25 @@
-"""View model: owns the task list and does all work on a background thread.
+"""View model: owns the task list and does all slow work on background threads.
 
 Threading design
 ----------------
 * The UI thread calls commands (add_task, update_task, remove_task, ...).
   They return immediately after putting a job on a queue.
-* One worker thread runs the jobs in order (so file saves never race each
-  other), changes the task list, and saves to disk.
-* The worker never touches Tk. It posts events to a second queue, and the
-  view calls pump() on the UI thread to receive them.
+* One worker thread runs the jobs in order. It is the ONLY thread that talks
+  to the backend (a local file or the server), so requests never overlap.
+* With a server, a small sync thread wakes up every few seconds and queues a
+  "sync" job, so changes made on your other computers show up here.
+* Nothing but the UI thread touches Tk. The worker posts events to a queue,
+  and the view calls pump() on the UI thread to receive them.
 
 Events sent to the view
 -----------------------
-  "counts"  (shown, total)        how many tasks match the current view
-  "tasks"   list[Task]            filtered + sorted copies, ready to draw
-  "status"  str                   a message for the status line
-  "error"   str                   a problem message
-  "undo"    str | None            title of the task Undo would restore, or None
+  "counts"        (shown, total)   how many tasks match the current view
+  "tasks"         list[Task]       filtered + sorted copies, ready to draw
+  "status"        str              a message for the status line
+  "error"         str              a problem message
+  "undo"          str | None       title of the task Undo would restore, or None
+  "auth_required" str              the server no longer accepts our login
+  "logged_out"    str              the user's log-out request finished
 """
 from __future__ import annotations
 
@@ -25,7 +29,8 @@ import threading
 from datetime import date
 from typing import Callable, Optional
 
-from model import JsonStorage, Task
+from backend import AuthError, BackendError, NetworkError, TaskBackend
+from model import Task
 
 FILTERS = ("All", "Today", "Upcoming", "Overdue", "Done")
 SORTS = ("Due date", "Priority", "Title A-Z", "Newest first")
@@ -46,22 +51,30 @@ def check_fields(title: str, due: str) -> tuple[Optional[str], Optional[str]]:
 
 
 class PlannerViewModel:
-    def __init__(self, storage: Optional[JsonStorage] = None):
-        self._storage = storage or JsonStorage()
-        self._tasks: list[Task] = []
-        self._lock = threading.Lock()  # guards self._tasks
+    def __init__(self, backend: TaskBackend, sync_interval: Optional[float] = None):
+        self._backend = backend
 
-        # Touched only by the worker thread, so they need no lock:
+        # Touched only by the worker thread, so none of this needs a lock:
+        self._tasks: list[Task] = []
         self._undo_stack: list[tuple[int, Task]] = []   # (original index, task)
         self._filter = FILTERS[0]
         self._sort = SORTS[0]
         self._search = ""
+        self._offline = False
+        self._reconciling = False
 
         self._jobs: queue.Queue = queue.Queue()
         self._events: queue.Queue = queue.Queue()
         self._subscribers: list[Callable[[str, object], None]] = []
+        self._stop = threading.Event()
+        self._sync_pending = False
+
         self._worker = threading.Thread(target=self._run, name="planner-worker", daemon=True)
         self._worker.start()
+
+        if sync_interval and backend.is_remote:
+            self._sync_interval = sync_interval
+            threading.Thread(target=self._sync_loop, name="planner-sync", daemon=True).start()
 
     # ------------------------------------------------------------------
     # Observer plumbing (UI thread)
@@ -121,8 +134,12 @@ class PlannerViewModel:
         """Change what the list shows. Pass only the parts that changed."""
         self._jobs.put(lambda: self._do_set_view(filter_name, sort_name, search))
 
+    def logout(self) -> None:
+        self._jobs.put(self._do_logout)
+
     def shutdown(self) -> None:
         """Finish queued jobs (including saves), then stop the worker."""
+        self._stop.set()
         self._jobs.put(None)
         self._worker.join(timeout=5)
 
@@ -136,59 +153,81 @@ class PlannerViewModel:
                 return
             try:
                 job()
+            except AuthError as exc:
+                self._emit("auth_required", str(exc) or "Please log in again.")
+            except NetworkError as exc:
+                self._offline = True
+                self._emit("error", str(exc))
+            except BackendError as exc:
+                self._emit("error", str(exc))
+                self._reconcile()   # our copy may be out of date (e.g. task removed elsewhere)
             except Exception as exc:  # keep the worker alive no matter what
                 self._emit("error", f"Something went wrong: {exc}")
 
+    def _reconcile(self) -> None:
+        if not self._reconciling:
+            self._reconciling = True
+            self._jobs.put(self._do_reconcile)
+
+    def _do_reconcile(self) -> None:
+        try:
+            self._refresh()
+        finally:
+            self._reconciling = False
+
+    def _find(self, task_id: str) -> Optional[tuple[int, Task]]:
+        for index, task in enumerate(self._tasks):
+            if task.id == task_id:
+                return index, task
+        return None
+
     def _do_load(self) -> None:
-        loaded = self._storage.load()
-        with self._lock:
-            self._tasks = loaded
+        self._tasks = self._backend.list_tasks()
+        self._offline = False
         self._undo_stack.clear()
         self._emit("undo", None)
-        self._publish(f"Loaded {len(loaded)} task(s).")
+        self._publish(f"Loaded {len(self._tasks)} task(s).")
 
     def _do_add(self, title: str, due: Optional[str], priority: int, description: str) -> None:
-        with self._lock:
-            self._tasks.append(Task(title=title, due=due, priority=priority, description=description))
-        self._save_and_publish()
+        self._backend.add_task(Task(title=title, due=due, priority=priority, description=description))
+        self._refresh("Saved.")
 
     def _do_update(self, task_id: str, title: str, due: Optional[str],
                    description: str, priority: int) -> None:
-        with self._lock:
-            for t in self._tasks:
-                if t.id == task_id:
-                    t.title, t.due, t.description, t.priority = title, due, description, priority
-        self._save_and_publish("Task updated.")
+        self._backend.update_task(task_id, {
+            "title": title, "due": due, "description": description, "priority": priority,
+        })
+        self._refresh("Task updated.")
 
     def _do_toggle(self, task_id: str) -> None:
-        with self._lock:
-            for t in self._tasks:
-                if t.id == task_id:
-                    t.done = not t.done
-        self._save_and_publish()
+        found = self._find(task_id)
+        if found is None:               # someone removed it on another computer
+            self._refresh()
+            return
+        # Send the wanted end state (not "flip it"), so a repeat can't undo itself.
+        self._backend.update_task(task_id, {"done": not found[1].done})
+        self._refresh("Saved.")
 
     def _do_remove(self, task_id: str) -> None:
-        removed: Optional[tuple[int, Task]] = None
-        with self._lock:
-            for index, t in enumerate(self._tasks):
-                if t.id == task_id:
-                    removed = (index, self._tasks.pop(index))
-                    break
-        if removed is None:
+        found = self._find(task_id)
+        if found is None:
+            self._refresh()
             return
-        self._undo_stack.append(removed)
+        index, task = found
+        self._backend.delete_task(task_id)
+        self._undo_stack.append((index, task))
         del self._undo_stack[:-MAX_UNDO]          # keep only the most recent deletions
-        self._emit("undo", removed[1].title)
-        self._save_and_publish(f'Deleted "{removed[1].title}".')
+        self._emit("undo", task.title)
+        self._refresh(f'Deleted "{task.title}".')
 
     def _do_undo(self) -> None:
         if not self._undo_stack:
             return
-        index, task = self._undo_stack.pop()
-        with self._lock:
-            self._tasks.insert(min(index, len(self._tasks)), task)  # back where it was
+        index, task = self._undo_stack[-1]
+        self._backend.add_task(task, index)       # same id, back in its old position
+        self._undo_stack.pop()                    # only forget it once the restore worked
         self._emit("undo", self._undo_stack[-1][1].title if self._undo_stack else None)
-        self._save_and_publish(f'Restored "{task.title}".')
+        self._refresh(f'Restored "{task.title}".')
 
     def _do_set_view(self, filter_name: Optional[str], sort_name: Optional[str],
                      search: Optional[str]) -> None:
@@ -200,17 +239,49 @@ class PlannerViewModel:
             self._search = search
         self._publish()
 
+    def _do_logout(self) -> None:
+        self._backend.logout()
+        self._emit("logged_out", "You have been signed out.")
+
     # ------------------------------------------------------------------
-    def _save_and_publish(self, status: str = "Saved.") -> None:
-        with self._lock:
-            snapshot = list(self._tasks)
-        self._storage.save(snapshot)
+    # Syncing with the server
+    # ------------------------------------------------------------------
+    def _sync_loop(self) -> None:
+        while not self._stop.wait(self._sync_interval):
+            if not self._sync_pending:        # don't pile up jobs if the server is slow
+                self._sync_pending = True
+                self._jobs.put(self._do_sync)
+
+    def _do_sync(self) -> None:
+        try:
+            try:
+                tasks = self._backend.list_tasks()
+            except NetworkError:
+                if not self._offline:
+                    self._offline = True
+                    self._emit("status", "Offline: can't reach the server. Retrying...")
+                return
+            status = None
+            if self._offline:
+                self._offline = False
+                status = "Back online."
+            if tasks != self._tasks:          # only redraw when something actually changed
+                self._tasks = tasks
+                self._publish(status)
+            elif status:
+                self._emit("status", status)
+        finally:
+            self._sync_pending = False
+
+    # ------------------------------------------------------------------
+    def _refresh(self, status: Optional[str] = None) -> None:
+        self._tasks = self._backend.list_tasks()
+        self._offline = False
         self._publish(status)
 
     def _publish(self, status: Optional[str] = None) -> None:
-        """Send the view filtered, sorted copies so it never touches shared state."""
-        with self._lock:
-            everything = [dataclasses.replace(t) for t in self._tasks]
+        """Send the view filtered, sorted copies so it never touches our list."""
+        everything = [dataclasses.replace(t) for t in self._tasks]
         visible = self._apply_view(everything)
         self._emit("counts", (len(visible), len(everything)))
         self._emit("tasks", visible)

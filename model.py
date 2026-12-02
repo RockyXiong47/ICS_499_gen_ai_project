@@ -29,7 +29,7 @@ class Task:
             return False
 
 
-def _task_from_dict(d: dict) -> Task:
+def task_from_dict(d: dict) -> Task:
     """Build a Task from saved JSON, tolerating older files."""
     d = dict(d)
     if "notes" in d and "description" not in d:   # older versions called it "notes"
@@ -49,7 +49,7 @@ class JsonStorage:
             return []
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
-            return [_task_from_dict(d) for d in data]
+            return [task_from_dict(d) for d in data]
         except (json.JSONDecodeError, TypeError, AttributeError, OSError):
             # Unreadable file: set it aside so it isn't overwritten, start fresh.
             try:

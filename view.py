@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import tkinter
 from datetime import date, timedelta
+from typing import Optional
 
 import customtkinter as ctk
 
@@ -38,10 +39,11 @@ def pretty_date(iso: str) -> str:
 
 
 class PlannerView(ctk.CTk):
-    def __init__(self, vm: PlannerViewModel):
+    def __init__(self, vm: PlannerViewModel, username: Optional[str] = None):
         super().__init__()
         self.vm = vm
-        self.title("Planner")
+        self.username = username   # None when running without a server
+        self.title(f"Planner - {username}" if username else "Planner")
         self.geometry("740x800")
         self.minsize(660, 520)
 
@@ -53,6 +55,9 @@ class PlannerView(ctk.CTk):
         self._editor = None
         self._total = 0
         self._last_search = ""
+        self._closing = False
+        self.signed_out = False          # main.py checks these after the window closes
+        self.sign_out_message = ""
 
         self._build_ui()
 
@@ -148,6 +153,14 @@ class PlannerView(ctk.CTk):
         self.undo_button.grid(row=0, column=2, padx=(8, 0))
         self.undo_button.grid_remove()  # hidden until something has been deleted
 
+        if self.username:
+            ctk.CTkLabel(bottom, text=f"Signed in as {self.username}", text_color=MUTED).grid(
+                row=0, column=3, padx=(16, 0))
+            self.logout_button = ctk.CTkButton(
+                bottom, text="Log out", width=70, fg_color="gray40", hover_color="gray30",
+                command=self._log_out)
+            self.logout_button.grid(row=0, column=4, padx=(8, 0))
+
     def _bind_shortcuts(self) -> None:
         for sequence in ("<Control-z>", "<Command-z>"):
             try:
@@ -215,10 +228,17 @@ class PlannerView(ctk.CTk):
     # ------------------------------------------------------------------
     def _poll(self) -> None:
         self.vm.pump()
-        self.after(50, self._poll)
+        if not self._closing:
+            self.after(50, self._poll)
 
     def _on_event(self, kind: str, payload: object) -> None:
-        if kind == "tasks":
+        if self._closing:
+            return  # the window is going away; ignore anything still queued
+        if kind == "auth_required":
+            self._leave(str(payload))
+        elif kind == "logged_out":
+            self._leave(str(payload))
+        elif kind == "tasks":
             self._render(payload)  # type: ignore[arg-type]
         elif kind == "counts":
             shown, total = payload  # type: ignore[misc]
@@ -338,6 +358,19 @@ class PlannerView(ctk.CTk):
             command=lambda tid=t.id: self.vm.remove_task(tid),
         ).grid(row=row, column=COL_DELETE, padx=(0, 6), pady=4)
 
+    def _log_out(self) -> None:
+        self.logout_button.configure(state="disabled")
+        self.vm.logout()
+
+    def _leave(self, message: str) -> None:
+        """Close this window and tell main.py to show the login screen again."""
+        self.signed_out = True
+        self.sign_out_message = message
+        self._on_close()
+
     def _on_close(self) -> None:
+        if self._closing:
+            return
+        self._closing = True
         self.vm.shutdown()  # flush any queued saves before exiting
         self.destroy()
